@@ -295,6 +295,17 @@ public class SuperTuxKartActivity extends SDLActivity
         return new String[]{ "SDL2" };
     }
     // ------------------------------------------------------------------------
+    /* Command line arguments from the "args" string extra of the launch
+     * intent, e.g. am start ... --es args "--race-now --track=lighthouse". */
+    @Override
+    protected String[] getArguments()
+    {
+        String args = getIntent().getStringExtra("args");
+        if (args == null || args.trim().isEmpty())
+            return new String[0];
+        return args.trim().split("\\s+");
+    }
+    // ------------------------------------------------------------------------
     protected String getMainSharedObject()
     {
         return getContext().getApplicationInfo().nativeLibraryDir + "/libmain.so";
