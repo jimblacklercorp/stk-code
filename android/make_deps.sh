@@ -386,6 +386,81 @@ build_deps()
 
             cd "$DIRNAME/deps-$ARCH_OPTION/libadrenotools"
             git submodule update --init
+
+            # liblinkernsbypass patches libdl from a static constructor as soon
+            # as libSDL2.so is loaded, even on GPUs that never use a custom
+            # driver. On Android 17 libdl is BTI guarded and the mprotect that
+            # should lift that targets the stack, so the call into libdl raises
+            # SIGILL and the game crashes at launch. Resolve lazily, and give up
+            # (falling back to the system Vulkan loader) when patching fails.
+            patch -p1 -d lib/linkernsbypass <<'EOF'
+--- a/android_linker_ns.cpp
++++ b/android_linker_ns.cpp
+@@ -20,9 +20,14 @@
+ 
+ static bool lib_loaded;
+ 
++static void resolve_linker_symbols();
+ 
+ /* Public API */
+ bool linkernsbypass_load_status() {
++    // Resolve lazily on first use instead of in a static constructor, so the
++    // libdl patching only runs when a custom driver is actually loaded.
++    static bool resolved{(resolve_linker_symbols(), true)};
++    (void)resolved;
+     return lib_loaded;
+ }
+ 
+@@ -126,14 +131,14 @@
+ }
+ 
+ /* Private */
+-__attribute__((constructor)) static void resolve_linker_symbols() {
++static void resolve_linker_symbols() {
+     using loader_dlopen_t = void *(*)(const char *, int, const void *);
+ 
+     if (android_get_device_api_level() < 28)
+         return;
+ 
+     // ARM64 specific function walking to locate the internal dlopen handler
+-    auto loader_dlopen{[]() {
++    auto loader_dlopen{[]() -> loader_dlopen_t {
+         union BranchLinked {
+             uint32_t raw;
+ 
+@@ -149,18 +154,27 @@
+         static_assert(sizeof(BranchLinked) == 4, "BranchLinked is wrong size");
+ 
+         // Some devices ship with --X mapping for exexecutables so work around that
+-        mprotect(align_ptr(reinterpret_cast<void *>(&dlopen)), getpagesize(), PROT_WRITE | PROT_READ | PROT_EXEC);
++        if (mprotect(align_ptr(reinterpret_cast<void *>(&dlopen)), getpagesize(), PROT_WRITE | PROT_READ | PROT_EXEC))
++            return nullptr;
+ 
+         // dlopen is just a wrapper for __loader_dlopen that passes the return address as the third arg hence we can just walk it to find __loader_dlopen
++        // Give up instead of running off the end of a dlopen that looks different
+         auto blInstr{reinterpret_cast<BranchLinked *>(&dlopen)};
+-        while (!blInstr->Verify())
++        for (int i{}; i < 16 && !blInstr->Verify(); i++)
+             blInstr++;
++        if (!blInstr->Verify())
++            return nullptr;
+ 
+         return reinterpret_cast<loader_dlopen_t>(blInstr + blInstr->offset);
+     }()};
++    if (!loader_dlopen)
++        return;
+ 
+     // Protect the loader_dlopen function to remove the BTI attribute (since this is an internal function that isn't intended to be jumped indirectly to)
+-    mprotect(align_ptr(reinterpret_cast<void *>(&loader_dlopen)), getpagesize(), PROT_WRITE | PROT_READ | PROT_EXEC);
++    // This must protect the branch target itself (not the local variable on the stack), and if it fails the
++    // page stays BTI guarded, so calling it would raise SIGILL: give up and let callers use the system driver
++    if (mprotect(align_ptr(reinterpret_cast<void *>(loader_dlopen)), getpagesize(), PROT_WRITE | PROT_READ | PROT_EXEC))
++        return;
+ 
+     // Passing dlopen as a caller address tricks the linker into using the internal unrestricted namespace letting us access libraries that are normally forbidden in the classloader namespace imposed on apps
+     auto ldHandle{loader_dlopen("ld-android.so", RTLD_LAZY, reinterpret_cast<void *>(&dlopen))};
+EOF
+            check_error
             cmake . -DCMAKE_TOOLCHAIN_FILE=../../../cmake/Toolchain-android.cmake \
                     -DHOST=$HOST -DARCH=$ARCH -DCMAKE_C_FLAGS="-fpic -O3 -g"      \
                     -DCMAKE_CXX_FLAGS="-fpic -O3 -g"                              \
