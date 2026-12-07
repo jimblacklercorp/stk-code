@@ -1778,6 +1778,10 @@ std::vector<uint32_t> GEVulkanDrawCall::getDefaultDynamicOffsets() const
 // ----------------------------------------------------------------------------
 void GEVulkanDrawCall::bindAllMaterials(VkCommandBuffer cmd)
 {
+    // The pipeline layout is created lazily once there are visible nodes, so
+    // it can still be VK_NULL_HANDLE here (renderPipeline() has the same guard)
+    if (m_pipeline_layout == VK_NULL_HANDLE)
+        return;
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
         m_pipeline_layout, 0, 1,
         m_texture_descriptor->getDescriptorSet(), 0, NULL);
